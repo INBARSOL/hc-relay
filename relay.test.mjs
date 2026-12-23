@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
   validateSearchResponse,
+  validatePhotoUrls,
   deduplicateByContentHash,
   loadPhotoHashCache,
   savePhotoHashCache,
@@ -253,5 +254,56 @@ describe('photo hash cache persistence', () => {
     loadPhotoHashCache(file)
     assert.deepEqual(_photoHashCache.get('https://c.com/x.png'), { hash: 'aabbcc', date: TODAY })
     assert.deepEqual(_photoHashCache.get('https://c.com/y.png'), { hash: 'failed', date: TODAY })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Photo validation: only a definitive "gone" may drop a photo
+// ---------------------------------------------------------------------------
+
+describe('validatePhotoUrls', () => {
+  const url = 'https://v.com/a.png'
+  const today = new Date().toISOString().slice(0, 10)
+  const withFetch = async (impl, fn) => {
+    const original = globalThis.fetch
+    globalThis.fetch = impl
+    _photoHashCache.clear()
+    try { return await fn() } finally { globalThis.fetch = original }
+  }
+  const reply = (status, type = 'image/png') => async () => ({ ok: status < 400, status, headers: new Headers({ 'content-type': type }) })
+
+  for (const status of [403, 429, 500, 503]) {
+    it(`keeps the photo on a temporary HTTP ${status}`, () =>
+      withFetch(reply(status), async () => assert.deepEqual(await validatePhotoUrls([url]), [url])))
+  }
+  it('keeps the photo on a network error', () =>
+    withFetch(async () => { throw new Error('timeout') }, async () => assert.deepEqual(await validatePhotoUrls([url]), [url])))
+  for (const status of [404, 410]) {
+    it(`drops the photo on HTTP ${status}`, () =>
+      withFetch(reply(status), async () => assert.deepEqual(await validatePhotoUrls([url]), [])))
+  }
+  it('drops a URL that serves something other than an image', () =>
+    withFetch(reply(200, 'text/html'), async () => assert.deepEqual(await validatePhotoUrls([url]), [])))
+  it('checks each photo at most once a day', async () => {
+    let calls = 0
+    await withFetch(async () => { calls++; return reply(200)() }, async () => {
+      await validatePhotoUrls([url])
+      await validatePhotoUrls([url])
+    })
+    assert.equal(calls, 1)
+  })
+  it('still downloads and hashes a photo that was only checked', () =>
+    withFetch(async () => ({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode('same').buffer }), async () => {
+      _resetRunCounters()
+      const other = 'https://v.com/b.png'
+      _photoHashCache.set(url, { date: today, checked: today })
+      _photoHashCache.set(other, { date: today, checked: today })
+      assert.deepEqual(await deduplicateByContentHash([url, other]), [url])
+    }))
+  it('refreshes the date of a photo still in use, so it never expires', async () => {
+    _photoHashCache.clear()
+    _photoHashCache.set(url, { hash: 'aa', date: '2026-01-01' })
+    await deduplicateByContentHash([url])
+    assert.equal(_photoHashCache.get(url).date, today)
   })
 })

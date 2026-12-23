@@ -221,7 +221,7 @@ async function geocodeAddress(address, city, borough) {
 }
 
 const HC_API = 'https://a806-housingconnectapi.nyc.gov/HPDPublicAPI/api/Lottery/'
-const CONTACT_URL = 'https://github.com/INBARSOL/lotto-lane-relay'
+const CONTACT_URL = 'https://github.com/INBARSOL/hc-relay'
 const UA = `LottoLane/1.0 (${CONTACT_URL})`
 
 const SEARCH_PAYLOAD = JSON.stringify({
@@ -308,6 +308,7 @@ async function fetchSearch() {
       Referer: 'https://housingconnect.nyc.gov/',
     },
     body: SEARCH_PAYLOAD,
+    signal: AbortSignal.timeout(30_000),
   })
   if (!res.ok) {
     const body = await res.text().catch(() => '')
@@ -324,6 +325,7 @@ async function fetchSearch() {
 async function fetchDetail(lotteryId) {
   const res = await fetch(`${HC_API}GetLotteryAdvertisement?lotteryId=${lotteryId}`, {
     headers: { 'User-Agent': UA, Accept: 'application/json' },
+    signal: AbortSignal.timeout(20_000),
   })
   if (!res.ok) throw new Error(`GetLotteryAdvertisement?lotteryId=${lotteryId} failed: HTTP ${res.status}`)
   return res.json()
@@ -338,6 +340,7 @@ async function postListing(searchListingRaw, detailData, nearby) {
       'User-Agent': UA,
     },
     body: JSON.stringify({ searchListingRaw, detailData, nearby }),
+    signal: AbortSignal.timeout(30_000),
   })
   if (!res.ok) {
     const body = await res.text().catch(() => '')
@@ -347,13 +350,25 @@ async function postListing(searchListingRaw, detailData, nearby) {
 }
 
 /**
- * Validate photo URLs with HEAD requests. Returns urls that return HTTP 200
- * with an image/* content-type. Silently drops failures.
- * Also accumulates global photo stats for the owner alert in /ingest/complete.
+ * Drop photos that are definitely gone; keep everything else.
+ *
+ * A photo is dropped only on a definitive answer: HTTP 404/410, or a success
+ * response that is not an image. Timeouts, 5xx, 429 and 403 say nothing about
+ * the photo itself, so it is kept and checked again on the next run.
+ *
+ * A photo that passed today is not checked again until tomorrow (UTC), so a
+ * normal run makes no photo requests to Housing Connect.
  */
-async function validatePhotoUrls(urls) {
+export async function validatePhotoUrls(urls) {
+  const today = new Date().toISOString().slice(0, 10)
   const valid = []
   for (const url of urls) {
+    const cached = _photoHashCache.get(url)
+    if (cached?.checked === today) {
+      valid.push(url)
+      continue
+    }
+    globalPhotoStats.validated++
     try {
       const res = await fetch(url, {
         method: 'HEAD',
@@ -362,16 +377,19 @@ async function validatePhotoUrls(urls) {
       })
       const ct = res.headers.get('content-type') ?? ''
       if (res.ok && ct.startsWith('image/')) {
+        _photoHashCache.set(url, { date: today, ...cached, checked: today })
         valid.push(url)
-      } else {
-        log(`WARNING: photo HEAD failed ${url} — HTTP ${res.status} content-type=${ct}`)
-        globalPhotoStats.failed++
+        continue
       }
-    } catch (err) {
-      log(`WARNING: photo HEAD error ${url}: ${err.message}`)
       globalPhotoStats.failed++
+      const gone = res.ok || res.status === 404 || res.status === 410
+      log(`WARNING: photo check ${url} — HTTP ${res.status} content-type=${ct} — ${gone ? 'dropped' : 'kept'}`)
+      if (!gone) valid.push(url)
+    } catch (err) {
+      globalPhotoStats.failed++
+      log(`WARNING: photo check ${url}: ${err.message} — kept`)
+      valid.push(url)
     }
-    globalPhotoStats.validated++
   }
   return valid
 }
@@ -384,7 +402,7 @@ const globalPhotoStats = { validated: 0, failed: 0, deduped: 0 }
 
 /** Max photo downloads per relay run. URLs beyond the cap are kept as-is. */
 export const DOWNLOAD_CAP = 50
-/** Drop cache entries older than this many days. */
+/** Drop cache entries for photos not seen in any listing for this many days. */
 const CACHE_MAX_AGE_DAYS = 30
 
 /**
@@ -398,11 +416,13 @@ export const PHOTO_HASH_CACHE_FILE =
 
 /**
  * In-memory store for the current run.
- * Each entry: { hash: '<hex>' | 'failed', date: 'YYYY-MM-DD' }
+ * Each entry: { hash?: '<hex>' | 'failed', date: 'YYYY-MM-DD', checked?: 'YYYY-MM-DD' }
+ *   date           — last day the photo was seen (for 'failed': day of the attempt)
+ *   checked        — last day the photo URL was confirmed to serve an image
  *   hash='failed'  — last download attempt failed; retry allowed next day
  *   hash=<hex>     — SHA-256 of the image bytes; skip download on cache hit
  */
-export const _photoHashCache = new Map() // url → { hash, date }
+export const _photoHashCache = new Map() // url → { hash?, date, checked? }
 
 /** How many real photo downloads have been made this run. */
 export let _downloadsThisRun = 0
@@ -479,7 +499,7 @@ export async function deduplicateByContentHash(urls) {
   for (const url of urls) {
     const cached = _photoHashCache.get(url)
 
-    if (cached) {
+    if (cached?.hash) {
       if (cached.hash === 'failed') {
         if (cached.date === today) {
           // Already failed today — keep URL, count as cache hit
@@ -489,8 +509,10 @@ export async function deduplicateByContentHash(urls) {
         }
         // Failed on a prior day — fall through to retry
       } else {
-        // Valid cached hash — no download needed
+        // Valid cached hash — no download needed. Refresh the date so photos
+        // still in use never expire (they would all expire on the same day).
         cacheHits++
+        cached.date = today
         if (seen.has(cached.hash)) {
           log(`INFO: duplicate photo removed (same content as ${seen.get(cached.hash)}): ${url}`)
           globalPhotoStats.deduped++
@@ -517,14 +539,14 @@ export async function deduplicateByContentHash(urls) {
         signal: AbortSignal.timeout(10_000),
       })
       if (!res.ok) {
-        _photoHashCache.set(url, { hash: 'failed', date: today })
+        _photoHashCache.set(url, { ...cached, hash: 'failed', date: today })
         result.push(url)
         failures++
         continue
       }
       const buf = Buffer.from(await res.arrayBuffer())
       const hash = createHash('sha256').update(buf).digest('hex')
-      _photoHashCache.set(url, { hash, date: today })
+      _photoHashCache.set(url, { ...cached, hash, date: today })
       if (seen.has(hash)) {
         log(`INFO: duplicate photo removed (same content as ${seen.get(hash)}): ${url}`)
         globalPhotoStats.deduped++
@@ -534,7 +556,7 @@ export async function deduplicateByContentHash(urls) {
       result.push(url)
     } catch (err) {
       log(`WARNING: photo hash-check failed for ${url}: ${err.message} — keeping it`)
-      _photoHashCache.set(url, { hash: 'failed', date: today })
+      _photoHashCache.set(url, { ...cached, hash: 'failed', date: today })
       result.push(url)
       failures++
     }
@@ -553,6 +575,7 @@ async function postComplete(total, errorCount, prevCount, observedIds, photoStat
       'User-Agent': UA,
     },
     body: JSON.stringify({ total, errorCount, prevCount, observedIds, photoStats }),
+    signal: AbortSignal.timeout(60_000),
   })
   if (!res.ok) {
     const body = await res.text().catch(() => '')
@@ -582,8 +605,10 @@ async function main() {
   // Pre-ingest drop check: if the new count is <50% of the stored count, something
   // is wrong with HC (partial outage, WAF block, API change). Fail without ingesting
   // so ghost-reconciliation never runs and existing listings are preserved.
+  let prevCount = 0
   if (!DRY_RUN) {
-    const prevCount = await fetchPrevCount()
+    prevCount = await fetchPrevCount()
+    if (prevCount === 0) log('WARNING: no previous listing count from the Worker — drop check skipped')
     if (prevCount >= 10 && listings.length < prevCount / 2) {
       console.error(
         `[relay] FATAL: listing count dropped from ${prevCount} to ${listings.length} (>${Math.round((1 - listings.length / prevCount) * 100)}% drop) — aborting ingest (no withdrawals made)`,
@@ -600,7 +625,7 @@ async function main() {
   let nearbyCount = 0
   const statuses = {}
   // All IDs observed in this run (regardless of per-listing errors) — used for ghost detection.
-  const observedIds = listings.map(l => String(l.lotteryId ?? l.LotteryId)).filter(Boolean)
+  const observedIds = listings.map(l => l.lotteryId ?? l.LotteryId).filter(Boolean).map(String)
 
   if (DRY_RUN) {
     log(`DRY_RUN=1 — would POST ${listings.length} listings to ${WORKER_URL ?? '(WORKER_URL not set)'}`)
@@ -694,7 +719,7 @@ async function main() {
   savePhotoHashCache()
 
   // 5. Signal completion — Worker does drop check, ghost reconcile, logs watchdog event, pings healthcheck
-  const completeResult = await postComplete(listings.length, errorCount, listings.length, observedIds, globalPhotoStats)
+  const completeResult = await postComplete(listings.length, errorCount, prevCount || listings.length, observedIds, globalPhotoStats)
   log(`complete: ${JSON.stringify(completeResult)}`)
 
   if (errorCount > 0) {
